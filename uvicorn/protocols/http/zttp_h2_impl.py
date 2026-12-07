@@ -73,6 +73,7 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.client: tuple[str, int] | None = None
         self.scheme: Literal["http", "https"] | None = None
         self.shutdown_requested = False
+        self.handling_events = False
 
         # Per-stream state, keyed by HTTP/2 stream id
         self.cycles: dict[int, RequestResponseCycle] = {}
@@ -124,6 +125,7 @@ class ZttpH2Protocol(asyncio.Protocol):
     def data_received(self, data: bytes) -> None:
         self._unset_keepalive_if_required()
 
+        self.handling_events = True
         try:
             self.conn.receive_data(data)
             self.handle_events()
@@ -133,16 +135,12 @@ class ZttpH2Protocol(asyncio.Protocol):
             self.flush()
             self.transport.close()
             return
+        finally:
+            self.handling_events = False
 
         self.flush()
-
-        # Frames that carry no stream-level event (SETTINGS, PING,
-        # WINDOW_UPDATE) cancelled the keep-alive timer above but never re-arm
-        # it, so re-arm now if the connection is idle.
-        if not self.cycles and self.timeout_keep_alive_task is None and not self.transport.is_closing():
-            self.timeout_keep_alive_task = self.loop.call_later(
-                self.timeout_keep_alive, self.timeout_keep_alive_handler
-            )
+        # WINDOW_UPDATE may have drained the queue.
+        self.handle_idle()
 
     def flush(self) -> None:
         """Write out bytes zttp queued outside a cycle's send path - the
@@ -183,13 +181,14 @@ class ZttpH2Protocol(asyncio.Protocol):
                 self.handle_rst_stream(event)
             elif isinstance(event, zttp.GoAway):
                 self.shutdown_requested = True
-                if not self.cycles:
-                    self._close_connection()
             # Settings, Ping and WindowUpdate need no action here: zttp tracks
             # the send windows internally, and `flush` writes whatever bytes
             # the new credit released.
 
     def handle_request(self, event: zttp.Request) -> None:
+        if not event.target.isascii():
+            self.conn.stream(event.stream_id).reset(0x1)  # PROTOCOL_ERROR, RFC 9113 §8.1.1
+            return
         headers = (
             event.headers.to_list(lowercase_names=True)
             if isinstance(event.headers, zttp.HeaderBlock)
@@ -243,12 +242,16 @@ class ZttpH2Protocol(asyncio.Protocol):
             resume_reading=self.resume_reading_if_idle,
         )
         self.cycles[event.stream_id] = cycle
+        if event.end_stream:
+            cycle.more_body = False
+            cycle.message_event.set()
 
         if self.config.reset_contextvars:
             task = self.loop.create_task(cycle.run_asgi(app), context=contextvars.Context())
         else:
             task = self.loop.create_task(cycle.run_asgi(app))
         task.add_done_callback(self.tasks.discard)
+        task.add_done_callback(self.on_app_done)
         self.tasks.add(task)
 
     def handle_rst_stream(self, event: zttp.RstStream) -> None:
@@ -258,6 +261,10 @@ class ZttpH2Protocol(asyncio.Protocol):
         if not cycle.response_complete:
             cycle.disconnected = True
             cycle.message_event.set()
+            # Wake the sends parked in `drain`; streams still open park again.
+            if self.flow.write_paused:
+                self.flow.resume_writing()
+                self.flow.pause_writing()
         self.on_stream_closed()
 
     def resume_reading_if_idle(self) -> None:
@@ -270,9 +277,13 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.flow.resume_reading()
 
     def on_response_complete(self, stream_id: int) -> None:
+        if self.cycles.pop(stream_id, None) is not None:
+            self.on_stream_closed()
+
+    def on_app_done(self, task: asyncio.Task[None]) -> None:
         self.server_state.total_requests += 1
-        self.cycles.pop(stream_id, None)
-        self.on_stream_closed()
+        # Resetting a stream after its response completed drops zttp's queued bytes.
+        self.handle_idle()
 
     def on_stream_closed(self) -> None:
         if self.transport.is_closing():
@@ -283,19 +294,27 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.resume_reading_if_idle()
 
         self._unset_keepalive_if_required()
+        self.handle_idle()
 
-        if not self.cycles:
-            if self.shutdown_requested:
-                self._close_connection()
-                return
+    def handle_idle(self) -> None:
+        """Close a drained connection that is shutting down, or arm the keep-alive timer.
+
+        Keep-alive also runs while response bytes wait for flow-control credit, during
+        shutdown too, so a peer that stops granting credit is closed once it has been
+        silent that long.
+        """
+        # With an eager task factory an app can finish mid-batch, before a later frame opens a stream or queues a reply.
+        if self.handling_events or self.cycles or self.transport.is_closing():
+            return
+        if self.shutdown_requested and not self.conn.has_pending_send():
+            self._close_connection()
+        elif self.timeout_keep_alive_task is None:
             self.timeout_keep_alive_task = self.loop.call_later(
                 self.timeout_keep_alive, self.timeout_keep_alive_handler
             )
 
     def _close_connection(self) -> None:
         """Send GOAWAY and close the transport."""
-        if self.transport.is_closing():
-            return
         self.conn.close()
         self.flush()
         self.transport.close()
@@ -305,23 +324,22 @@ class ZttpH2Protocol(asyncio.Protocol):
         Called by the server to commence a graceful shutdown.
 
         Closes immediately when idle; otherwise new streams are refused with
-        503 and the connection closes once the last in-flight stream finishes.
+        503 and the connection closes once the last response is fully sent.
         """
         self.shutdown_requested = True
-        if not self.cycles:
-            self._close_connection()
+        self.handle_idle()
 
     def pause_writing(self) -> None:
         """
         Called by the transport when the write buffer exceeds the high water mark.
         """
-        self.flow.pause_writing()  # pragma: no cover
+        self.flow.pause_writing()
 
     def resume_writing(self) -> None:
         """
         Called by the transport when the write buffer drops below the low water mark.
         """
-        self.flow.resume_writing()  # pragma: no cover
+        self.flow.resume_writing()
 
     def timeout_keep_alive_handler(self) -> None:
         """
@@ -430,8 +448,8 @@ class RequestResponseCycle:
 
     # ASGI interface
     async def send(self, message: ASGISendEvent) -> None:
-        if self.flow.write_paused and not self.disconnected:
-            await self.flow.drain()  # pragma: no cover
+        while self.flow.write_paused and not self.disconnected:
+            await self.flow.drain()
 
         if self.disconnected:
             return

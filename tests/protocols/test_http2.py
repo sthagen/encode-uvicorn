@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+import sys
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 import anyio
@@ -11,7 +13,7 @@ import pytest
 
 from tests.response import Response
 from tests.utils import run_server
-from uvicorn._types import ASGIReceiveCallable, ASGISendCallable, ASGISendEvent, Scope
+from uvicorn._types import ASGIReceiveCallable, ASGISendCallable, ASGISendEvent, HTTPScope, Scope
 from uvicorn.config import Config
 from uvicorn.lifespan.off import LifespanOff
 from uvicorn.lifespan.on import LifespanOn
@@ -111,8 +113,11 @@ class MockTimerHandle:
 
 
 class MockTask:
-    def add_done_callback(self, callback: Callable[[], None]):
-        pass
+    def __init__(self) -> None:
+        self.callbacks: list[Callable[[MockTask], None]] = []
+
+    def add_done_callback(self, callback: Callable[[MockTask], None]) -> None:
+        self.callbacks.append(callback)
 
 
 class MockLoop:
@@ -121,8 +126,9 @@ class MockLoop:
         self._later: list[MockTimerHandle] = []
 
     def create_task(self, coroutine: Any, **kwargs: Any) -> Any:
-        self._tasks.insert(0, coroutine)
-        return MockTask()
+        task = MockTask()
+        self._tasks.insert(0, (coroutine, task))
+        return task
 
     def call_later(self, delay: float, callback: Callable[[], None], *args: Any) -> MockTimerHandle:
         handle = MockTimerHandle(self._later, delay, callback, args)
@@ -130,7 +136,12 @@ class MockLoop:
         return handle
 
     async def run_one(self):
-        return await self._tasks.pop()
+        coroutine, task = self._tasks.pop()
+        try:
+            return await coroutine
+        finally:
+            for callback in task.callbacks:
+                callback(task)
 
     def run_later(self, with_delay: float) -> None:
         later: list[MockTimerHandle] = []
@@ -148,6 +159,7 @@ class MockProtocol(asyncio.Protocol):
     conn: Any
     flow: Any
     cycles: dict[int, Any]
+    server_state: ServerState
     timeout_keep_alive_task: Any
 
     def shutdown(self) -> None: ...
@@ -158,9 +170,10 @@ class MockProtocol(asyncio.Protocol):
 def get_connected_protocol(
     app: Callable[..., Any],
     lifespan: LifespanOff | LifespanOn | None = None,
+    loop: asyncio.AbstractEventLoop | MockLoop | None = None,
     **kwargs: Any,
 ) -> MockProtocol:
-    loop = MockLoop()
+    loop = loop or MockLoop()
     transport = MockTransport(sslcontext=True)
     config = Config(app=app, http="zttp", http2=True, **kwargs)
     lifespan = lifespan or LifespanOff(config)
@@ -173,6 +186,14 @@ def get_connected_protocol(
 def frame(ftype: int, flags: int, stream_id: int, payload: bytes) -> bytes:
     header = len(payload).to_bytes(3, "big") + bytes([ftype, flags]) + stream_id.to_bytes(4, "big")
     return header + payload
+
+
+@dataclass(frozen=True)
+class H2Response:
+    status: int
+    headers: tuple[tuple[bytes, bytes], ...]
+    body: bytes = b""
+    ended: bool = False
 
 
 class H2Client:
@@ -207,21 +228,21 @@ class H2Client:
             events.append(event)
         return events
 
-    def parse_responses(self, data: bytes) -> dict[int, tuple[int, list[tuple[bytes, bytes]], bytes, bool]]:
-        responses: dict[int, tuple[int, list[tuple[bytes, bytes]], bytes, bool]] = {}
+    def parse_responses(self, data: bytes) -> dict[int, H2Response]:
+        responses: dict[int, H2Response] = {}
         for event in self.events(data):
             if isinstance(event, zttp.Response):
                 headers = event.headers.to_list() if isinstance(event.headers, zttp.HeaderBlock) else event.headers
-                responses[event.stream_id] = (event.status_code, headers, b"", False)
+                responses[event.stream_id] = H2Response(status=event.status_code, headers=tuple(headers))
             elif isinstance(event, zttp.Data):
-                status, headers, body, ended = responses[event.stream_id]
-                responses[event.stream_id] = (status, headers, body + event.data, ended)
+                response = responses[event.stream_id]
+                responses[event.stream_id] = replace(response, body=response.body + event.data)
             elif isinstance(event, zttp.EndOfMessage):
-                status, headers, body, _ = responses[event.stream_id]
-                responses[event.stream_id] = (status, headers, body, True)
+                response = responses[event.stream_id]
+                responses[event.stream_id] = replace(response, ended=True)
         return responses
 
-    def parse_response(self, data: bytes, stream_id: int = 1) -> tuple[int, list[tuple[bytes, bytes]], bytes, bool]:
+    def parse_response(self, data: bytes, stream_id: int = 1) -> H2Response:
         return self.parse_responses(data)[stream_id]
 
 
@@ -236,11 +257,11 @@ async def test_get_request():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, headers, body, ended = client.parse_response(protocol.transport.buffer)
-    assert status == 200
-    assert (b"content-type", b"text/plain; charset=utf-8") in headers
-    assert body == b"Hello, world"
-    assert ended
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 200
+    assert (b"content-type", b"text/plain; charset=utf-8") in response.headers
+    assert response.body == b"Hello, world"
+    assert response.ended
 
 
 @pytest.mark.parametrize("te", [None, b"trailers"])
@@ -331,9 +352,30 @@ async def test_post_request():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, body, _ = client.parse_response(protocol.transport.buffer)
-    assert status == 200
-    assert body == b'Body: {"hello": "world"}'
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 200
+    assert response.body == b'Body: {"hello": "world"}'
+
+
+async def test_request_ended_by_headers_frame():
+    messages: list[Any] = []
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        messages.append(await receive())
+        await Response(b"ok")(scope, receive, send)
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+
+    client.request(b"POST", b"/", end=False)
+    # zttp's client ends a request with an empty DATA frame, so set END_STREAM on its HEADERS frame instead.
+    headers_frame = client.data_to_send().replace(b"\x01\x04\x00\x00\x00\x01", b"\x01\x05\x00\x00\x00\x01")
+    protocol.data_received(headers_frame)
+    with anyio.fail_after(1):
+        await protocol.loop.run_one()
+
+    assert messages == [{"type": "http.request", "body": b"", "more_body": False}]
+    assert client.parse_response(protocol.transport.buffer).status == 200
 
 
 async def test_request_scope():
@@ -410,12 +452,12 @@ async def test_multiplexed_requests():
     await protocol.loop.run_one()
 
     responses = client.parse_responses(protocol.transport.buffer)
-    status, _, body, _ = responses[first.stream_id]
-    assert status == 200
-    assert body == b"Served /first"
-    status, _, body, _ = responses[second.stream_id]
-    assert status == 200
-    assert body == b"Served /second"
+    first_response = responses[first.stream_id]
+    assert first_response.status == 200
+    assert first_response.body == b"Served /first"
+    second_response = responses[second.stream_id]
+    assert second_response.status == 200
+    assert second_response.body == b"Served /second"
 
 
 async def test_streaming_response():
@@ -432,10 +474,10 @@ async def test_streaming_response():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, body, ended = client.parse_response(protocol.transport.buffer)
-    assert status == 200
-    assert body == b"123"
-    assert ended
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 200
+    assert response.body == b"123"
+    assert response.ended
 
 
 async def test_head_request_has_no_body():
@@ -450,11 +492,11 @@ async def test_head_request_has_no_body():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, headers, body, ended = client.parse_response(protocol.transport.buffer)
-    assert status == 200
-    assert (b"content-type", b"text/plain") in headers
-    assert body == b""
-    assert ended
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 200
+    assert (b"content-type", b"text/plain") in response.headers
+    assert response.body == b""
+    assert response.ended
 
 
 async def test_204_response_has_no_body():
@@ -466,10 +508,10 @@ async def test_204_response_has_no_body():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, body, ended = client.parse_response(protocol.transport.buffer)
-    assert status == 204
-    assert body == b""
-    assert ended
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 204
+    assert response.body == b""
+    assert response.ended
 
 
 async def test_app_exception_returns_500():
@@ -483,9 +525,9 @@ async def test_app_exception_returns_500():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, body, _ = client.parse_response(protocol.transport.buffer)
-    assert status == 500
-    assert body == b"Internal Server Error"
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 500
+    assert response.body == b"Internal Server Error"
 
 
 async def test_app_returning_without_response_returns_500():
@@ -499,9 +541,33 @@ async def test_app_returning_without_response_returns_500():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, body, _ = client.parse_response(protocol.transport.buffer)
-    assert status == 500
-    assert body == b"Internal Server Error"
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 500
+    assert response.body == b"Internal Server Error"
+
+
+@pytest.mark.parametrize("target", [b"/caf\xc3\xa9", b"/?q=caf\xc3\xa9"])
+async def test_non_ascii_target_resets_stream(target: bytes):
+    protocol = get_connected_protocol(Response("Hello, world", media_type="text/plain"))
+    client = H2Client()
+
+    client.request(b"GET", target)
+    client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    await protocol.loop.run_one()
+
+    assert not protocol.loop._tasks
+    assert not protocol.transport.is_closing()
+    events = client.events(protocol.transport.buffer)
+    assert any(
+        isinstance(event, zttp.RstStream) and event.stream_id == 1 and event.error_code == 0x1 for event in events
+    )
+    assert any(
+        isinstance(event, zttp.Response) and event.stream_id == 3 and event.status_code == 200 for event in events
+    )
+    assert any(
+        isinstance(event, zttp.Data) and event.stream_id == 3 and event.data == b"Hello, world" for event in events
+    )
 
 
 async def test_partial_response_resets_stream():
@@ -544,9 +610,9 @@ async def test_limit_concurrency_returns_503():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, body, _ = client.parse_response(protocol.transport.buffer)
-    assert status == 503
-    assert body == b"Service Unavailable"
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 503
+    assert response.body == b"Service Unavailable"
 
 
 async def test_connection_specific_response_headers_are_stripped():
@@ -574,14 +640,14 @@ async def test_connection_specific_response_headers_are_stripped():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, headers, _, _ = client.parse_response(protocol.transport.buffer)
-    assert status == 200
-    names = [name for name, _ in headers]
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 200
+    names = [name for name, _ in response.headers]
     assert b"connection" not in names
     assert b"keep-alive" not in names
     assert b"transfer-encoding" not in names
-    assert (b"te", b"trailers") in headers
-    assert (b"x-custom", b"kept") in headers
+    assert (b"te", b"trailers") in response.headers
+    assert (b"x-custom", b"kept") in response.headers
 
 
 async def test_response_shorter_than_content_length_resets_stream():
@@ -637,6 +703,34 @@ async def test_rst_stream_disconnects_the_app():
 
     assert received_disconnect
     assert not protocol.transport.is_closing()
+
+
+async def test_rst_stream_unblocks_a_send_waiting_on_a_paused_transport():
+    app = Response("Hello, world", media_type="text/plain")
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+
+    reset = client.request()
+    sibling = client.request()
+    protocol.data_received(client.data_to_send())
+    protocol.pause_writing()
+    reset_task = asyncio.get_running_loop().create_task(protocol.loop.run_one())
+    sibling_task = asyncio.get_running_loop().create_task(protocol.loop.run_one())
+    await anyio.wait_all_tasks_blocked()
+    assert not reset_task.done()
+
+    buffer = protocol.transport.buffer
+    protocol.data_received(frame(0x03, 0, reset.stream_id, (0x8).to_bytes(4, "big")))
+    await anyio.wait_all_tasks_blocked()
+    reset_task_done = reset_task.done()
+    buffer_while_paused = protocol.transport.buffer
+
+    protocol.resume_writing()
+    await asyncio.gather(reset_task, sibling_task)
+    assert reset_task_done
+    assert buffer_while_paused == buffer
+    assert client.parse_response(protocol.transport.buffer, stream_id=sibling.stream_id).status == 200
 
 
 async def test_connection_lost_disconnects_the_app():
@@ -740,16 +834,16 @@ async def test_shutdown_refuses_new_streams_and_closes_after_last_response():
     second = client.request(b"GET", b"/")
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
-    status, _, body, _ = client.parse_response(protocol.transport.buffer, stream_id=second.stream_id)
-    assert status == 503
-    assert body == b"Service Unavailable"
+    response = client.parse_response(protocol.transport.buffer, stream_id=second.stream_id)
+    assert response.status == 503
+    assert response.body == b"Service Unavailable"
 
     protocol.transport.clear_buffer()
     release.set()
     await task
-    status, _, body, _ = client.parse_response(protocol.transport.buffer, stream_id=first.stream_id)
-    assert status == 200
-    assert body == b"done"
+    response = client.parse_response(protocol.transport.buffer, stream_id=first.stream_id)
+    assert response.status == 200
+    assert response.body == b"done"
     assert protocol.transport.is_closing()
 
 
@@ -812,8 +906,8 @@ async def test_early_response_ignores_late_request_frames():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, _, _ = client.parse_response(protocol.transport.buffer)
-    assert status == 200
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 200
 
     protocol.data_received(frame(0x00, 0, stream.stream_id, b"late data"))
     protocol.data_received(frame(0x00, 0x01, stream.stream_id, b"the end"))
@@ -843,18 +937,178 @@ async def test_window_update_flushes_pending_response_data():
     protocol.data_received(frame(0x08, 0, stream.stream_id, increment))
     assert len(protocol.transport.buffer) > written
 
-    # Count the DATA payload on the wire directly: zttp's client cannot read a
-    # body larger than its own 64 KiB receive window.
+    assert sent_body(protocol.transport.buffer) == (len(body), True)
+
+
+def sent_body(buffer: bytes) -> tuple[int, bool]:
+    """Count the DATA payload on the wire and whether END_STREAM was sent.
+
+    zttp's client cannot read a body larger than its own 64 KiB receive window.
+    """
     i, received, ended = 0, 0, False
-    buffer = protocol.transport.buffer
     while i + 9 <= len(buffer):
         length = int.from_bytes(buffer[i : i + 3], "big")
         if buffer[i + 3] == 0x00:
             received += length
             ended = ended or bool(buffer[i + 4] & 0x01)
         i += 9 + length
-    assert received == len(body)
-    assert ended
+    return received, ended
+
+
+def grant_window(protocol: MockProtocol, stream_id: int, increment: int = 100_000) -> None:
+    protocol.data_received(frame(0x08, 0, 0, increment.to_bytes(4, "big")))
+    protocol.data_received(frame(0x08, 0, stream_id, increment.to_bytes(4, "big")))
+
+
+async def response_waiting_for_window(app: Callable[..., Any], **kwargs: Any) -> tuple[MockProtocol, zttp.Stream]:
+    protocol = get_connected_protocol(app, **kwargs)
+    client = H2Client()
+    stream = client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    await protocol.loop.run_one()
+    assert not protocol.cycles
+    assert protocol.conn.has_pending_send()
+    return protocol, stream
+
+
+async def test_shutdown_waits_for_response_waiting_for_window():
+    protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000))
+
+    protocol.shutdown()
+    assert not protocol.transport.is_closing()
+
+    grant_window(protocol, stream.stream_id)
+    assert sent_body(protocol.transport.buffer) == (100_000, True)
+    assert protocol.transport.is_closing()
+
+
+async def test_goaway_waits_for_response_waiting_for_window():
+    protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000))
+
+    protocol.data_received(frame(0x07, 0, 0, (0).to_bytes(4, "big") + (0).to_bytes(4, "big")))
+    assert not protocol.transport.is_closing()
+
+    grant_window(protocol, stream.stream_id)
+    assert sent_body(protocol.transport.buffer) == (100_000, True)
+    assert protocol.transport.is_closing()
+
+
+async def test_window_update_rearms_keep_alive_while_response_waits_for_window():
+    protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000), timeout_keep_alive=5)
+    armed = protocol.timeout_keep_alive_task
+    assert armed is not None
+
+    grant_window(protocol, stream.stream_id, increment=1_000)
+    assert protocol.conn.has_pending_send()
+    assert protocol.timeout_keep_alive_task is not None
+    assert protocol.timeout_keep_alive_task is not armed
+    assert not protocol.transport.is_closing()
+
+
+async def test_keep_alive_closes_peer_that_stops_granting_credit():
+    protocol, _ = await response_waiting_for_window(Response(b"x" * 100_000), timeout_keep_alive=5)
+
+    protocol.loop.run_later(with_delay=5)
+    assert protocol.conn.has_pending_send()
+    assert protocol.transport.is_closing()
+
+
+async def test_keep_alive_closes_peer_that_stops_granting_credit_during_shutdown():
+    protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000), timeout_keep_alive=5)
+
+    protocol.shutdown()
+    grant_window(protocol, stream.stream_id, increment=1_000)
+    assert protocol.conn.has_pending_send()
+    assert not protocol.transport.is_closing()
+
+    protocol.loop.run_later(with_delay=5)
+    assert protocol.transport.is_closing()
+
+
+async def test_shutdown_closes_after_app_error_drops_response_waiting_for_window():
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await Response(b"x" * 100_000)(scope, receive, send)
+        protocol.shutdown()
+        raise RuntimeError("after the response")
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+    client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    await protocol.loop.run_one()
+
+    assert not protocol.conn.has_pending_send()
+    assert protocol.transport.is_closing()
+
+
+async def test_reset_followed_by_request_in_one_read_does_not_arm_keep_alive():
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await release.wait()
+        await Response("done")(scope, receive, send)
+
+    protocol = get_connected_protocol(app, timeout_keep_alive=5)
+    client = H2Client()
+    first = client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    first.reset()
+    client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+
+    assert len(protocol.cycles) == 1
+    assert protocol.timeout_keep_alive_task is None
+    release.set()
+    await protocol.loop.run_one()
+    await protocol.loop.run_one()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="asyncio.eager_task_factory was added in Python 3.12")
+async def test_app_finishing_eagerly_mid_read_does_not_arm_keep_alive():  # pragma: py-lt-312
+    release = asyncio.Event()
+
+    async def app(scope: HTTPScope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        if scope["path"] == "/slow":
+            await release.wait()
+        await Response("done")(scope, receive, send)
+
+    loop = asyncio.get_running_loop()
+    task_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    protocol = get_connected_protocol(app, loop=loop, timeout_keep_alive=5)
+    try:
+        client = H2Client()
+        client.request(b"GET", b"/")
+        client.request(b"GET", b"/slow")
+        protocol.data_received(client.data_to_send())
+
+        assert len(protocol.cycles) == 1
+        assert protocol.timeout_keep_alive_task is None
+    finally:
+        loop.set_task_factory(task_factory)
+        release.set()
+        while protocol.cycles:
+            await asyncio.sleep(0)
+        protocol.connection_lost(None)
+
+
+async def test_request_is_counted_when_its_app_returns():
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await release.wait()
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+    stream = client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    stream.reset()
+    protocol.data_received(client.data_to_send())
+    assert protocol.server_state.total_requests == 0
+
+    release.set()
+    await protocol.loop.run_one()
+    assert protocol.server_state.total_requests == 1
 
 
 async def test_app_returning_value_resets_stream():
@@ -905,9 +1159,9 @@ async def test_response_body_before_start_returns_500():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, body, _ = client.parse_response(protocol.transport.buffer)
-    assert status == 500
-    assert body == b"Internal Server Error"
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 500
+    assert response.body == b"Internal Server Error"
 
 
 async def test_unexpected_message_after_start_resets_stream():
@@ -954,9 +1208,9 @@ async def test_reset_contextvars_runs_each_stream_in_a_fresh_context():
     protocol.data_received(client.data_to_send())
     await protocol.loop.run_one()
 
-    status, _, body, _ = client.parse_response(protocol.transport.buffer)
-    assert status == 200
-    assert body == b"Hello, world"
+    response = client.parse_response(protocol.transport.buffer)
+    assert response.status == 200
+    assert response.body == b"Hello, world"
 
 
 async def test_eof_received_is_a_no_op():
@@ -1018,9 +1272,9 @@ async def test_prior_knowledge_preface_selects_http2():
     assert isinstance(h2_protocol, ZttpH2Protocol)
     await h2_protocol.loop.run_one()
 
-    status, _, body, _ = client.parse_response(transport.buffer)
-    assert status == 200
-    assert body == b"Hello, world"
+    response = client.parse_response(transport.buffer)
+    assert response.status == 200
+    assert response.body == b"Hello, world"
 
 
 async def test_prior_knowledge_preface_split_across_packets():
@@ -1038,9 +1292,9 @@ async def test_prior_knowledge_preface_split_across_packets():
     assert isinstance(h2_protocol, ZttpH2Protocol)
     await h2_protocol.loop.run_one()
 
-    status, _, body, _ = client.parse_response(transport.buffer)
-    assert status == 200
-    assert body == b"Hello, world"
+    response = client.parse_response(transport.buffer)
+    assert response.status == 200
+    assert response.body == b"Hello, world"
 
 
 async def test_http1_request_selects_http1():
